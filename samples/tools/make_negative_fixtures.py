@@ -12,6 +12,7 @@ Usage: python3 make_negative_fixtures.py --build-root samples/build
 from __future__ import annotations
 
 import argparse
+import struct
 from pathlib import Path
 
 AR_MAGIC_FAT = b"!<arch>\n"
@@ -35,6 +36,44 @@ def ar_header(name_field: bytes, size: int, mode: str = "644") -> bytes:
         + field(str(size).encode(), 10)
         + END
     )
+
+
+def make_truncated_symtab_object() -> bytes:
+    """ELF64-LE ET_REL whose SHT_SYMTAB points beyond EOF.
+
+    Only the header, the section-header table and a tiny string table exist;
+    reading the declared symbol table would run off the file, which the
+    service must report (path + symbol-table offset) rather than silently
+    treating the member as symbol-less.
+    """
+    ehdr_size = 64
+    shentsize = 64
+    shoff = ehdr_size
+    strtab_off = shoff + 3 * shentsize
+    strtab = b"\x00symbol_one\x00symbol_two\x00"
+    sym_off = strtab_off + len(strtab) + 4096  # far past EOF
+    sym_entsize, sym_count = 24, 2
+
+    out = bytearray(b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8)
+    out += struct.pack("<HH", 1, 62)       # e_type=ET_REL, e_machine=x86-64
+    out += struct.pack("<I", 1)            # e_version
+    out += b"\x00" * 8                      # e_entry
+    out += b"\x00" * 8                      # e_phoff
+    out += struct.pack("<Q", shoff)        # e_shoff
+    out += struct.pack("<I", 0)            # e_flags
+    out += struct.pack("<HHH", ehdr_size, 0, 0)  # e_ehsize/e_phentsize/e_phnum
+    out += struct.pack("<HHH", shentsize, 3, 0)  # e_shentsize/e_shnum/e_shstrndx
+    assert len(out) == ehdr_size, len(out)
+
+    def section(stype: int, off: int, size: int, link: int, entsize: int) -> bytes:
+        return struct.pack("<IIQQQQIIQQ", 0, stype, 0, 0, off, size,
+                           link, 0, 1, entsize)
+
+    out += section(0, 0, 0, 0, 0)                                    # null
+    out += section(2, sym_off, sym_count * sym_entsize, 2, sym_entsize)  # SYMTAB
+    out += section(3, strtab_off, len(strtab), 0, 0)                 # STRTAB
+    out += strtab
+    return bytes(out)
 
 
 def main() -> int:
@@ -66,6 +105,12 @@ def main() -> int:
     bad_name = b"obj/bad/bad.o/"  # 14 chars, fits the 16-byte name field
     bad_record = ar_header(bad_name + b" " * (16 - len(bad_name)), size=len(bad_object))
     (lib / "libbadobj_thin.a").write_bytes(AR_MAGIC_THIN + bad_record)
+
+    # 4) A "valid ELF magic" object whose section table declares a symbol
+    #    table starting well past EOF (symbol-table truncation).  It must be
+    #    rejected with object_invalid + offset even though the object is never
+    #    selected for packaging.
+    (bad_dir / "truncsym.o").write_bytes(make_truncated_symtab_object())
 
     print("negative fixtures written under", lib)
     for p in sorted(lib.glob("*.a")):

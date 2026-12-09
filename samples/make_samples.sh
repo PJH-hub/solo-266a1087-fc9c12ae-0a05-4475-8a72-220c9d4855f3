@@ -15,6 +15,8 @@
 #   build/lib/bad_magic.a                bad-magic negative fixture
 #   build/lib/truncated_thin.a           truncated member-record fixture
 #   build/lib/libbadobj_thin.a           thin member backed by non-ELF file
+#   build/lib/libdbg_thin.a              thin members with a huge .debug_big
+#                                        section (incremental-read scenario)
 #   expected/*.out                       captured outputs of the original links
 set -euo pipefail
 
@@ -38,6 +40,7 @@ mkdir -p "$BUILD/lib" \
          "$BUILD/obj/extra" \
          "$BUILD/obj/ghost" \
          "$BUILD/obj/bad" \
+         "$BUILD/obj/dbg" \
          "$EXPECTED"
 
 compile() {
@@ -58,6 +61,13 @@ compile d1_util.c               obj/d1/util.o
 compile d2_util.c               obj/d2/util.o
 compile unused.c                obj/extra/unused.o
 compile missing_ghost.c         obj/ghost/ghost.o
+compile dbg_keep.c              obj/dbg/keep.o
+compile dbg_heavy.c             obj/dbg/heavy.o
+compile main_dbg_keep.c          main_dbg_keep.o
+compile main_dbg_heavy.c         main_dbg_heavy.o
+compile swap.c                  obj/dbg/swap_v1.o
+compile swap_v2.c               obj/dbg/swap_v2.o
+compile main_swap.c              main_swap.o
 
 echo "==> creating GNU thin archives (member names are build-root relative)"
 # Run inside BUILD so the stored thin member names match the paths the
@@ -86,7 +96,20 @@ echo "==> creating GNU thin archives (member names are build-root relative)"
         obj/chain/top.o
 
     "$AR_BIN" rcT lib/libmissing_thin.a obj/ghost/ghost.o
+
+    "$AR_BIN" rcT lib/libdbg_thin.a \
+        obj/dbg/keep.o \
+        obj/dbg/heavy.o
 )
+
+# Attach a large debug-only section to the *unselected* member.  The service
+# must not read this payload when it analyses libdbg_thin.a through
+# main_dbg_keep.o (or through the cached second entry main_dbg_heavy.o).  The
+# ELF section table/symbol tables stay tiny, so metadata reads remain constant.
+DEBUG_BLOB="$BUILD/obj/dbg/debug_blob.bin"
+head -c 4194304 /dev/zero > "$DEBUG_BLOB"
+objcopy --add-section .debug_big="$DEBUG_BLOB" "$BUILD/obj/dbg/heavy.o"
+rm -f "$DEBUG_BLOB"
 
 # The missing-object scenario: the thin archive keeps its symbol index and
 # header, but the backing object is gone.
@@ -94,6 +117,24 @@ rm -f "$BUILD/obj/ghost/ghost.o"
 
 echo "==> crafting byte-level negative fixtures"
 python3 "$TOOLS/make_negative_fixtures.py" --build-root "$BUILD"
+
+# Thin archive whose second record is an ELF with a truncated symbol table but
+# which the chosen entry never selects.  The service must still reject it with
+# the offending object path/offset.
+(
+    cd "$BUILD"
+    "$AR_BIN" rcT lib/libtruncsym_thin.a obj/dbg/keep.o obj/bad/truncsym.o
+)
+
+# "Replaced member" scenario: install v1 as the canonical object, build a thin
+# archive around it.  The verifier swaps in v2's bytes at the same path while
+# preserving size and mtime.  objcopy strips/rebuilds would change layout, so
+# v1/v2 are padded to a common length by the verifier itself.
+cp "$BUILD/obj/dbg/swap_v1.o" "$BUILD/obj/dbg/swap.o"
+(
+    cd "$BUILD"
+    "$AR_BIN" rcT lib/libswap_thin.a obj/dbg/swap.o
+)
 
 echo "==> performing the ORIGINAL links and capturing expected output"
 (

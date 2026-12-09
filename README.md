@@ -33,17 +33,19 @@ FastAPI 提供一个打包接口：
 ├── service/
 │   └── app/
 │       ├── main.py                # FastAPI 路由、请求模型、错误处理、/healthz
-│       ├── packager.py            # 路径 confinement、符号闭包、编排、manifest
+│       ├── packager.py            # 路径 confinement、符号闭包、按需读取、manifest
 │       ├── arfmt.py               # GNU ar 薄/胖库解析器 + 普通 .a 写入器
-│       ├── elfread.py             # 纯 stdlib 的 ELF 重定位对象/符号表解析
+│       ├── elfread.py             # 纯 stdlib、按区间读取的 ELF 符号表解析
+│       ├── objectcache.py         # 跨请求的成员元数据/哈希缓存（签名校验）
 │       ├── errors.py              # 结构化错误类型与错误码
 │       └── cli.py                 # 同一核心的命令行入口
-├── service/tests/test_core.py     # 8 个 unittest（格式字节 + 真实 gcc/ar 集成 + 重符号去重）
+├── service/tests/test_core.py     # 14 个 unittest（格式字节 + 真实 gcc/ar 集成 +
+│                                  #   按需读取/缓存复用/换版对象/截断符号表）
 └── samples/
-    ├── src/                       # 样例 C 源码（间接链、同名 util、负例入口）
-    ├── tools/make_negative_fixtures.py  # 字节级构造坏魔数/截断/非 ELF 负例
+    ├── src/                       # 样例 C 源码（间接链、同名 util、调试段、换版对象、负例）
+    ├── tools/make_negative_fixtures.py  # 字节级构造坏魔数/截断/非 ELF/截断符号表负例
     ├── make_samples.sh            # 编译 + ar 建薄库 + 原始链接 + 捕获期望输出
-    ├── verify_e2e.py              # 对活的 HTTP 服务跑 77 项端到端检查
+    ├── verify_e2e.py              # 对活的 HTTP 服务跑 108 项端到端检查
     ├── expected/                  # 原始链接的标准输出（fw/indirect/samename）
     ├── build/                     # 由脚本生成的构建树（gitignore，已在工作区生成）
     └── work/                      # 验证产物、报告、日志（gitignore）
@@ -93,7 +95,7 @@ BUILD_ROOT=$PWD/samples/build \
 PYTHONPATH=$PWD/service \
 python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-# 终端 B：跑全套 77 项检查（会再次重建样例）
+# 终端 B：跑全套 108 项检查（会再次重建样例）
 python3 samples/verify_e2e.py --base-url http://127.0.0.1:8000
 
 # 一键脚本（自动启停 uvicorn）：
@@ -167,7 +169,10 @@ Manifest 关键字段：
 
 ### `GET /healthz`（别名 `/health`）
 
-返回 `status`、`build_root`、`build_root_exists` 以及 `ar/gcc/nm/readelf` 路径与版本。
+返回 `status`、`build_root`、`build_root_exists`、`object_cache`（命中/未命中、为
+元数据与完整内容各读取了多少字节）以及 `ar/gcc/nm/readelf` 路径与版本。读取字节计数
+可用于确认缓存生效：同一进程内换入口复查一份未变薄库时，未入包成员的读取量不随
+其调试段增长。
 
 ### 错误格式
 
@@ -193,7 +198,7 @@ Manifest 关键字段：
 | `archive_truncated` | 422 | 60 字节成员头读不全、头/表/成员数据声明长度超出文件 | `offset`、`needed/available`、`record_stage` |
 | `archive_bad_member_record` | 422 | 头结束符不是 `` `\n ``、数值字段不可解析、`/offset` 长名引用越界 | 头内偏移、`actual_*` |
 | `archive_format_error` | 422 | 符号表/长名表结构非法、输出超出 32 位索引范围 | `offset` / `field` |
-| `object_invalid` | 422 | 成员/入口不是合法 ELF 或 `e_type != ET_REL`（含把文本/归档当对象） | 成员 `path`、`offset`、`actual_magic_hex` |
+| `object_invalid` | 422 | 成员/入口不是合法 ELF 或 `e_type != ET_REL`（含把文本/归档当对象）；或符号表声明长度越过文件末尾（即使该成员本次未入包） | 成员 `path`、`offset`、`symbol_index` / `actual_magic_hex` |
 | `required_object_missing` | 422 | 闭包选中的薄库成员其 backing `.o` 不存在 | `path`（缺失对象路径）、`archive_offset`、`member_name`、`required_symbols` |
 
 服务端只做纯函数式分析、不写临时文件、不保存请求状态；异常被统一处理器转成上述
@@ -226,7 +231,25 @@ JSON，因此一次失败不会影响下一次请求（验证器在整批负例�
 解析与机器架构无关（x86/ARM/RISC-V 的 `.o` 都能读符号）；另检测 `.llvmbc` 段以便
 识别 LLVM 位码对象。非 ELF、共享对象/可执行文件/嵌套归档等都会以成员路径报错。
 
-### 5.3 链接闭包与顺序（`service/app/packager.py`）
+**按区间读取**：`parse_elf_reader` 不再需要整文件在内存里，而是通过
+`BytesReader` / `FileRangeReader`（`os.pread`）只读 ELF 头、节头表、符号表及其字符串
+表——正好是取用闭包所需的元数据。对象的 `.debug_*` 等巨段从不进入内存，也不会因
+请求而读入。符号表声明长度越过文件末尾时，即使该成员未被闭包选中也会以成员路径与
+符号表偏移报 `object_invalid`；`parse_elf_bytes` 仍用于胖库内联成员。
+
+### 5.3 跨请求复用与按需载荷（`service/app/objectcache.py`）
+
+`/analyze` 与 `/package` 每次请求都会重新解析薄库记录、重新走闭包，但**对象元数据**
+（ELF 类型/架构、提供/需求符号集、以及已经打包过的成员 SHA-256）按文件签名缓存：
+`(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`。签名包含 inode 与 ctime，
+因此即使换版对象的**路径、大小和修改时间都和原来相同**，重写/替换产生的新 inode 或
+新 ctime 也会使缓存失效——清单与成品 SHA-256 必然来自当前字节。只有**本次入选**的
+薄库成员才会 `read_full` 读取完整对象（且分块读取、前后复核签名；并发替换时报错而
+不产出错库），用于生成归档与逐成员 SHA-256；这份载荷与哈希在有界预算内保留，换入口
+再次选中同一未变成员时无需重读/重算。未入包成员只付元数据读取成本，且再次分析时
+元数据命中缓存、读取量为 0，与调试段大小无关。
+
+### 5.4 链接闭包与顺序（`service/app/packager.py`）
 
 复刻静态归档在单次链接中的取用结果：
 
@@ -261,14 +284,19 @@ JSON，因此一次失败不会影响下一次请求（验证器在整批负例�
 | 截断薄库（负例） | `main.o` | `lib/truncated_thin.a`（第二条 60 字节头只写了 30 字节）；验证器还对真库每个记录头生成 36 个切点 | `archive_truncated` 带偏移 |
 | 所需对象缺失（负例） | `main_missing.o` | `lib/libmissing_thin.a` 由真实 `obj/ghost/ghost.o` 建库后**删除该对象**，库内 `/` 索引仍有 `ghost_fn` | `required_object_missing`，路径含 `obj/ghost/ghost.o` |
 | 成员坏魔数（负例） | `main.o` | `lib/libbadobj_thin.a` 指向内容为纯文本的 `obj/bad/bad.o` | `object_invalid`，路径含 `obj/bad/bad.o` |
+| 截断符号表（负例） | `main_dbg_keep.o` | `lib/libtruncsym_thin.a` 的 `obj/bad/truncsym.o` 是合法 ELF 头、但 SYMTAB 声明起点越过 EOF；该成员**未被选中**也会报出 | `object_invalid`，含 `obj/bad/truncsym.o` 与符号表偏移 |
+| 调试段按需读取 | `main_dbg_keep.o` / `main_dbg_heavy.o` / `main.o` | `lib/libdbg_thin.a` 的 `obj/dbg/heavy.o` 带 4 MB `.debug_big`；第一个入口只收 `keep.o`，`heavy.o` 的载荷分文不读；换入口后未变成员的元数据命中缓存 | 不产生程序输出（检查 `/healthz` 字节计数） |
+| 换版对象 | `main_swap.o` | `lib/libswap_thin.a` 的 `obj/dbg/swap.o` 被 v2 字节原位替换（路径/大小/mtime 不变） | 清单/成品 SHA-256 与当前 v2 打包结果一致 |
 
 端到端验证器 `samples/verify_e2e.py`（仅用标准库 + 系统 `gcc/ar/nm`）对**活的
 HTTP 服务**执行：重建样例 → 三个场景的请求/清单/逐成员 SHA-256/`ar t`/`nm -s`/
 原地重链比对 → 用 `gcc -Wl,--trace` 的真实取用记录作为 ground truth 比对收录集合 →
 把 `samples/build` 重命名为 `samples/build_moved_<pid>` 后，用移动后的 `main.o` 与
 `work/packed_fw.a` 分别以直接路径和 `-L... -lpacked` 两种方式重链并比对输出 →
-全部负例与 36 个切点 → 错误批后的恢复请求；最后把目录名改回。报告写
-`samples/work/e2e_report.json`。
+调试段按需读取与跨入口复用的 `/healthz` 字节计数 →
+换版对象（同路径/大小/mtime）后的清单与成品 SHA → 全部负例（含未选中成员的截断
+符号表）与 36 个切点 → 负例后用合法对象原位恢复并再次分析 → 错误批后的恢复请求；
+最后把目录名改回。报告写 `samples/work/e2e_report.json`。
 
 ## 7. 完工前实跑结果（本环境真实执行）
 
@@ -277,13 +305,16 @@ Python 3.11.2；Web 栈固定为 FastAPI 0.115.6 / Starlette 0.41.3 / Pydantic 2
 Uvicorn 0.34.0（与 `requirements.txt`、`Dockerfile` 一致）。
 
 1. **单元测试**：`PYTHONPATH=service python3 -m unittest discover -s service/tests`
-   → `Ran 8 tests ... OK`。覆盖：最小薄库解析、坏魔数偏移、截断头偏移
+   → `Ran 14 tests ... OK`。覆盖：最小薄库解析、坏魔数偏移、截断头偏移
    （offset=68/available=30）、坏结束符、写入器往返与重复 basename/符号索引偏移、
-   奇数字节填充，以及用真实 gcc/ar 构造的“同名对象 + 未用成员 + 移动构建目录后
+   奇数字节填充，用真实 gcc/ar 构造的“同名对象 + 未用成员 + 移动构建目录后
    重链”集成测试（程序返回码 3 = 1+2）和“同一符号在两个成员中重复定义时仅取
-   库序首个提供者”的语义测试。
+   库序首个提供者”的语义测试；以及本次新增的按区间 ELF 解析与整文件解析结果一致、
+   截断符号表报偏移、未入包且带 2 MB 调试段的成员读取量不随调试段增长、
+   换版对象（同路径/大小/mtime）后清单与成品 SHA 与全新缓存打包一致、
+   坏对象/截断符号表在未入包时也报路径、用合法对象原位恢复后正常分析。
 2. **主机全量端到端**：`bash scripts/verify_host.sh`（脚本自行启动 uvicorn 并在退出时
-   清理）→ **`E2E RESULT: ALL 77 CHECKS PASSED`**，退出码 0。关键结果：
+   清理）→ **`E2E RESULT: ALL 108 CHECKS PASSED`**，退出码 0。关键结果：
    - 三个好场景均 `200`、返回胖 ar 魔数；manifest 顺序等于“薄库原记录过滤未用项”
      的顺序；输出库中每个成员字节 SHA-256 与对应源 `.o` 完全一致；`ar t`、
      `nm -s` 正常；用新库原地重链的程序输出分别等于 `INDIRECT result=111`、
@@ -294,6 +325,16 @@ Uvicorn 0.34.0（与 `requirements.txt`、`Dockerfile` 一致）。
      `gcc build_moved_*/main.o samples/work/packed_fw.a -o ...` 与
      `gcc build_moved_*/main.o -L samples/work/libdir -lpacked ...` 两种链接均成功，
      运行输出均为 `FW_DEMO result=3111`；测试结束目录已恢复；
+   - **按需读取**：`lib/libdbg_thin.a` 的 `obj/dbg/heavy.o` 带 4 MB `.debug_big`。
+     入口 `main_dbg_keep.o` 只选 `keep.o`，此时 `heavy.o` 的载荷一个字节都不读；
+     换入口 `main_dbg_heavy.o` 时只完整读取新入选的 `heavy.o`，未变的 `keep.o` 从
+     缓存命中；入口 `main.o`（闭包为空）的跨入口请求读取成员载荷 0 字节，成员元数据
+     读取量远小于调试段大小（`/healthz` 的 `object_cache` 计数为证）。
+   - **换版对象**：把 `obj/dbg/swap.o` 换成 v2 字节并保持路径、大小、mtime 不变后，
+     `/package` 清单中的成员 SHA-256 等于当前 v2 字节、成品 SHA-256 等于响应体重算，
+     `/analyze` 清单与 `/package` 清单逐字段一致。
+   - 负例新增：未选中成员的截断符号表（`object_invalid`，路径 `obj/bad/truncsym.o`，
+     带符号表偏移），随后用合法对象原位覆盖同一路径，再请求即恢复正常分析。
    - 负例：坏魔数（`archive_bad_magic`，offset 0）、截断薄库（`archive_truncated`，
      offset 68）、缺失 ghost（`required_object_missing`，路径
      `.../build/obj/ghost/ghost.o`）、非 ELF 成员（`object_invalid`，
@@ -302,12 +343,12 @@ Uvicorn 0.34.0（与 `requirements.txt`、`Dockerfile` 一致）。
      位置；所有错误响应都没有归档体与归档哈希头；
    - 错误批次之后再次请求旗舰库 → `200`、6 成员，服务全程无 traceback
      （`samples/work/uvicorn.log` 可见完整请求序列与干净关停）。
-3. **容器依赖闭包模拟**：用 `pip install --target /tmp/docker-sim -r requirements.txt`
+3. **容器依赖闭包模拟**：用 `pip install --target /tmp/deps -r requirements.txt`
    全新安装固定依赖（安装成功、版本与实测一致），以该闭包启动 uvicorn（应用代码仍
    取工作区 `service/app`，等价于镜像里“site-packages + `/app/app`”布局），再跑
-   `verify_e2e.py --skip-build` → **`ALL 76 CHECKS PASSED`**（比 77 少的 1 项是
-   `--skip-build` 跳过了 `make_samples.sh` 步骤本身）。
-4. 证据文件：`samples/work_final_run.log`（77 项完整日志）、
+   `verify_e2e.py --skip-build` → 全部检查通过（`--skip-build` 仅跳过
+   `make_samples.sh` 步骤本身）。
+4. 证据文件：`samples/work_final_run.log`（完整日志）、
    `samples/work/e2e_report.json`（结构化检查报告）、`samples/expected/*.out`
    （原始输出）、`samples/work/uvicorn.log`（服务访问日志）。
 
@@ -317,7 +358,7 @@ Uvicorn 0.34.0（与 `requirements.txt`、`Dockerfile` 一致）。
   因此无法在当前环境实际执行 `docker compose build/up` 与 `verify_compose.sh`。
   已做的替代验证：`docker-compose.yml` 通过 YAML 解析与结构检查；Dockerfile 所用
   基础镜像（debian:bookworm-slim）、gcc/binutils/Python 版本与本机实测环境一致；
-  `requirements.txt` 的固定闭包已在隔离 target 中全新安装并承载全套 76 项检查。
+  `requirements.txt` 的固定闭包已在隔离 target 中全新安装并承载全套 108 项检查。
   在带 Docker 的评定环境中执行 `bash scripts/verify_compose.sh` 即可得到容器内的
   一手结果；若构建或运行有差异，需要根据该脚本输出的日志再修。
 - 未做**交叉编译固件**（ARM/RISC-V）对象的真实链接样例：ELF/符号解析器架构无关，

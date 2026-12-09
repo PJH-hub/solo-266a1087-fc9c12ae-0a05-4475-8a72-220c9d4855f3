@@ -34,6 +34,7 @@ from .errors import (
     RequiredObjectMissing,
     RequestValidation,
 )
+from .objectcache import ConcurrentObjectChange, object_cache
 
 
 @dataclass
@@ -44,6 +45,7 @@ class MemberPlan:
     resolved_path: Path | None
     content: bytes | None
     elf: ElfInfo | None
+    signature: tuple[int, int, int, int, int] | None
     provider_symbols: list[str]
     source_sha256: str | None
     missing: bool = False
@@ -156,18 +158,18 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
         )
 
     try:
-        entry_bytes = entry_resolved.read_bytes()
-    except OSError as exc:
-        raise ObjectInvalid(f"cannot read entry object {entry_resolved}: {exc}",
-                            location={"type": "path", "path": str(entry_resolved)}) from exc
-    entry_elf = parse_elf_bytes(entry_bytes, str(entry_resolved))
+        entry_elf, _entry_cached = object_cache.get_elf(entry_resolved)
+    except ConcurrentObjectChange:
+        raise ObjectInvalid(
+            f"entry object changed while it was being read: {entry_resolved}",
+            location={"type": "path", "path": str(entry_resolved)},
+        )
 
     try:
         archive_bytes = thin_resolved.read_bytes()
     except OSError as exc:
         raise ObjectInvalid(f"cannot read archive {thin_resolved}: {exc}",
                             location={"type": "path", "path": str(thin_resolved)}) from exc
-
     archive = arfmt.parse_archive(archive_bytes, source_path=thin_resolved)
     records = archive.ordinary_members()
 
@@ -180,12 +182,13 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
             resolved_path=None,
             content=rec.data if not rec.thin_external else None,
             elf=None,
+            signature=None,
             provider_symbols=list(archive.index_names_by_offset.get(rec.header_offset, [])),
             source_sha256=None,
         )
 
         if not rec.thin_external and rec.data is not None:
-            # Fat input: the member payload is inline.
+            # Fat input: the member payload is already inline in the archive.
             plan.content = rec.data
             plan.source_sha256 = _sha256(rec.data)
             plan.elf = parse_elf_bytes(rec.data, rec.name)
@@ -202,18 +205,22 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
                           "archive_offset": rec.header_offset, "member_name": rec.name},
             )
         if resolved.is_file():
+            # Read only ELF header/section/symbol tables -- never the member's
+            # payload (debug sections can dwarf everything the link needs).
+            # Per-file metadata is additionally cached across requests by
+            # signature, so re-analysis with another entry does not re-read it.
             try:
-                content = resolved.read_bytes()
-            except OSError as exc:
+                info, cached = object_cache.get_elf(resolved)
+            except ConcurrentObjectChange:
                 raise ObjectInvalid(
-                    f"cannot read thin member {rec.name}: {exc}",
+                    f"thin member {rec.name} changed while it was being read: {resolved}",
                     location={"type": "path", "path": str(resolved),
                               "archive_offset": rec.header_offset},
-                ) from exc
-            plan.content = content
-            plan.source_sha256 = _sha256(content)
-            plan.elf = parse_elf_bytes(content, str(resolved))
-            plan.provider_symbols = list(plan.elf.defined_globals)
+                )
+            plan.elf = info
+            plan.signature = cached.signature
+            plan.source_sha256 = cached.sha256
+            plan.provider_symbols = list(info.defined_globals)
         else:
             # Missing backing file. The archive's own symbol index still tells
             # us what this record would provide; the closure decides whether
@@ -279,6 +286,33 @@ def analyze(build_root: str | Path, entry_path: str, thin_archive_path: str) -> 
 
     # Output order = original archive order (not extraction order).
     selected_in_order = [p for p in plans if p.selected]
+
+    # Only selected thin members need their payload bytes.  A member selected
+    # again by a later entry is served from the bounded payload cache when its
+    # signature is unchanged; otherwise it is read once (with a pre/post
+    # signature check that catches concurrent rebuilds) and hashed.
+    for plan in selected_in_order:
+        if plan.content is not None:
+            continue
+        assert plan.resolved_path is not None and plan.signature is not None
+        cached = object_cache.payload_entry(plan.resolved_path, plan.signature)
+        if cached is not None and cached.data is not None:
+            plan.content = cached.data
+            plan.source_sha256 = cached.sha256 or _sha256(cached.data)
+            continue
+        try:
+            data, _cached = object_cache.read_full(plan.resolved_path, plan.signature)
+        except ConcurrentObjectChange:
+            raise ObjectInvalid(
+                f"thin member {plan.display_name} changed while it was being "
+                f"read: {plan.resolved_path}",
+                location={"type": "path", "path": str(plan.resolved_path),
+                          "archive_offset": plan.record.header_offset},
+            )
+        plan.content = data
+        plan.source_sha256 = _sha256(data)
+        object_cache.note_payload(plan.resolved_path, plan.signature, data,
+                                  plan.source_sha256)
 
     out_members = [
         arfmt.OutputMember(

@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from . import packager
 from .errors import PackagingError
+from .objectcache import object_cache
 
 
 def _default_build_root() -> str:
@@ -87,6 +88,7 @@ def healthz() -> dict[str, Any]:
         "version": app.version,
         "build_root": str(BUILD_ROOT),
         "build_root_exists": BUILD_ROOT.is_dir(),
+        "object_cache": object_cache.stats_dict(),
         "toolchain": _toolchain_info(),
     }
 

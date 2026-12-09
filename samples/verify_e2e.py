@@ -159,7 +159,10 @@ def main() -> int:
     for needed in ("main.o", "lib/libfw_thin.a", "lib/lib_indirect_thin.a",
                    "lib/lib_samename_thin.a", "lib/bad_magic.a",
                    "lib/truncated_thin.a", "lib/libmissing_thin.a",
-                   "lib/libbadobj_thin.a", "main_missing.o"):
+                   "lib/libbadobj_thin.a", "lib/libtruncsym_thin.a",
+                   "lib/libdbg_thin.a", "obj/dbg/heavy.o",
+                   "lib/libswap_thin.a", "obj/dbg/swap_v1.o", "obj/dbg/swap_v2.o",
+                   "main_swap.o", "main_missing.o"):
         rep.check(f"fixture exists: build/{needed}", (BUILD / needed).exists())
     if rep.failures:
         write_report(rep)
@@ -305,6 +308,178 @@ def main() -> int:
                       and "obj/d2/util.o" in [m.get("build_relative_path") for m in man_samename["members"]]
                       and "obj/d1/util.o" in [m.get("build_relative_path") for m in man_samename["members"]],
                       str(names))
+
+    # Scenario D: incremental reads.  libdbg_thin.a's heavy.o carries a 4 MB
+    # debug-only section.  The first analysis through main_dbg_keep.o must not
+    # pull that payload, and a later cross-entry analysis must not read the
+    # unchanged, unselected members at all.
+    rep.section("3d. incremental reads: unselected debug payload is never read")
+    dbg_heavy = BUILD / "obj/dbg/heavy.o"
+    rep.check("fixture: heavy.o carries a multi-megabyte debug section",
+              dbg_heavy.is_file() and dbg_heavy.stat().st_size > (2 << 20),
+              f"size={dbg_heavy.stat().st_size if dbg_heavy.is_file() else 0}")
+
+    def cache_stats() -> dict:
+        try:
+            with urllib.request.urlopen(args.base_url.rstrip("/") + "/healthz", timeout=5) as resp:
+                return json.loads(resp.read().decode()).get("object_cache", {})
+        except Exception:  # noqa: BLE001
+            return {}
+
+    if dbg_heavy.is_file() and dbg_heavy.stat().st_size > (2 << 20):
+        before = cache_stats()
+        # 1st entry: selects keep.o; heavy.o (4 MB debug payload) is not used.
+        status, _headers, abody = post_json(args.base_url, "/api/v1/analyze",
+                                            {"entry": "main_dbg_keep.o",
+                                             "thin_archive": "lib/libdbg_thin.a"})
+        man_keep = json.loads(abody.decode("utf-8")) if status == 200 else {}
+        rep.check("debug scenario: keep entry analyzes 200", status == 200,
+                  f"status={status} body={abody[:300]!r}")
+        rep.check("debug scenario: keep entry selects exactly dbg/keep.o",
+                  [m["build_relative_path"] for m in man_keep.get("members", [])]
+                  == ["obj/dbg/keep.o"],
+                  str([m.get("build_relative_path") for m in man_keep.get("members", [])]))
+        mid = cache_stats()
+        delta_full = mid.get("bytes_read_full", 0) - before.get("bytes_read_full", 0)
+        # Only the selected keep.o is read in full (plus, on a cold cache, the
+        # entry object); heavy.o's 4 MB never is.
+        rep.check("debug scenario: first analysis reads no heavy.o payload",
+                  delta_full < (1 << 20),
+                  f"full bytes delta={delta_full}, heavy size={dbg_heavy.stat().st_size}")
+
+        # 2nd entry: heavy.o is now selected, but keep.o metadata is cached.
+        # Before reading heavy.o, record the metadata-read counter; a second
+        # analysis of the same archive must not re-read unchanged members'
+        # metadata or contents beyond what the new selection needs.
+        pre = cache_stats()
+        status2, _h2, b2 = post_json(args.base_url, "/api/v1/analyze",
+                                     {"entry": "main_dbg_heavy.o",
+                                      "thin_archive": "lib/libdbg_thin.a"})
+        man_heavy = json.loads(b2.decode("utf-8")) if status2 == 200 else {}
+        rep.check("debug scenario: heavy entry analyzes 200", status2 == 200,
+                  f"status={status2} body={b2[:300]!r}")
+        rep.check("debug scenario: heavy entry selects exactly dbg/heavy.o",
+                  [m["build_relative_path"] for m in man_heavy.get("members", [])]
+                  == ["obj/dbg/heavy.o"],
+                  str([m.get("build_relative_path") for m in man_heavy.get("members", [])]))
+        # Manifest hash of the now-selected heavy.o must match the source file.
+        if man_heavy.get("members"):
+            rep.check("debug scenario: heavy.o manifest sha256 matches source",
+                      man_heavy["members"][0]["sha256"] == sha256_file(dbg_heavy))
+        post = cache_stats()
+        # The second entry selects heavy.o (read once, at its true size) while
+        # keep.o is now unselected and its metadata came from the cache: the
+        # 2.7 KB keep.o is not re-inspected, let alone heavy.o's 4 MB payload
+        # being re-read.  (The requirement is about *unselected* members.)
+        rep.check("debug scenario: second entry read only the newly selected heavy.o",
+                  post.get("bytes_read_full", 0) - pre.get("bytes_read_full", 0)
+                  == dbg_heavy.stat().st_size,
+                  f"full read delta={post.get('bytes_read_full', 0) - pre.get('bytes_read_full', 0)}"
+                  f" (expected exactly the newly selected heavy.o: {dbg_heavy.stat().st_size})")
+        rep.check("debug scenario: unselected keep.o metadata was served from cache",
+                  post.get("hits", 0) >= 2,
+                  f"hits={post.get('hits')} after two entries (before={before.get('hits')})")
+
+        # Cross-entry with a neutral entry: no member is selected at all, so
+        # zero member bytes (metadata or payload) are read -- unchanged
+        # unselected members cost nothing even though heavy.o is 4 MB.
+        pre_neutral = cache_stats()
+        status_n, _hn, bn = post_json(args.base_url, "/api/v1/analyze",
+                                      {"entry": "main.o",
+                                       "thin_archive": "lib/libdbg_thin.a"})
+        neutral_man = json.loads(bn.decode("utf-8")) if status_n == 200 else {}
+        rep.check("debug scenario: neutral entry selects nothing",
+                  status_n == 200 and neutral_man.get("output", {}).get("member_count") == 0,
+                  f"status={status_n} count={neutral_man.get('output', {}).get('member_count')}")
+        post3 = cache_stats()
+        rep.check("debug scenario: neutral cross-entry reads no member payload",
+                  post3.get("bytes_read_full", 0) - pre_neutral.get("bytes_read_full", 0) == 0,
+                  f"full={post3.get('bytes_read_full', 0) - pre_neutral.get('bytes_read_full', 0)}")
+        rep.check("debug scenario: neutral cross-entry member metadata does not scale with debug size",
+                  post3.get("bytes_read_for_metadata", 0)
+                  - pre_neutral.get("bytes_read_for_metadata", 0) < (64 << 10),
+                  f"metadata={post3.get('bytes_read_for_metadata', 0) - pre_neutral.get('bytes_read_for_metadata', 0)}"
+                  f" (heavy.o={dbg_heavy.stat().st_size})")
+
+        # Same entry repeated: unchanged content is never re-read, and the
+        # manifest/archive SHA-256 stay identical to the first response.
+        pre_rep = cache_stats()
+        st_r, h_r, b_r = post_json(args.base_url, "/api/v1/package",
+                                   {"entry": "main_dbg_heavy.o",
+                                    "thin_archive": "lib/libdbg_thin.a"})
+        man_r = decode_manifest(h_r) if st_r == 200 else {}
+        post_r = cache_stats()
+        rep.check("debug scenario: repeat request reads zero bytes",
+                  post_r.get("bytes_read_full", 0) - pre_rep.get("bytes_read_full", 0) == 0
+                  and post_r.get("bytes_read_for_metadata", 0)
+                  - pre_rep.get("bytes_read_for_metadata", 0) == 0,
+                  f"full={post_r.get('bytes_read_full', 0) - pre_rep.get('bytes_read_full', 0)}"
+                  f" meta={post_r.get('bytes_read_for_metadata', 0) - pre_rep.get('bytes_read_for_metadata', 0)}")
+        st_p2, h_p2, b_p2 = post_json(args.base_url, "/api/v1/package",
+                                      {"entry": "main_dbg_heavy.o",
+                                       "thin_archive": "lib/libdbg_thin.a"})
+        rep.check("debug scenario: repeat archive bytes identical",
+                  st_p2 == 200 and b_p2 == b_r
+                  and decode_manifest(h_p2).get("output", {}).get("sha256")
+                  == man_r.get("output", {}).get("sha256"),
+                  f"status={st_p2}")
+
+    # Scenario E: a member is replaced (different bytes) while path, size and
+    # mtime stay the same.  The next analysis must reflect the current bytes
+    # in the manifest and the produced archive SHA-256, and the analyze-only
+    # manifest must equal the package response's manifest.
+    rep.section("3e. replaced member with same path/size/mtime is re-verified")
+    swap_v1 = BUILD / "obj/dbg/swap_v1.o"
+    swap_v2 = BUILD / "obj/dbg/swap_v2.o"
+    swap = BUILD / "obj/dbg/swap.o"
+    swap_lib = BUILD / "lib/libswap_thin.a"
+    rep.check("swap fixture objects exist", swap_v1.is_file() and swap_v2.is_file(),
+              f"{[str(p) for p in (swap_v1, swap_v2) if not p.is_file()]}")
+    if swap_v1.is_file() and swap_v2.is_file():
+        v1 = swap_v1.read_bytes()
+        v2 = swap_v2.read_bytes()
+        target = max(len(v1), len(v2))
+        v1p = v1 + b"\x00" * (target - len(v1))
+        v2p = v2 + b"\x00" * (target - len(v2))
+        rep.check("swap fixtures differ in bytes but share a padded length",
+                  v1p != v2p and len(v1p) == len(v2p) == target,
+                  f"target={target}")
+        swap.write_bytes(v1p)
+        orig_mtime = swap.stat().st_mtime_ns
+        subprocess.run([shutil.which("ar") or "ar", "rcT", str(swap_lib),
+                        "obj/dbg/swap.o"], cwd=str(BUILD), check=True,
+                       capture_output=True)
+        # Prime the service cache by selecting swap.o (v1).
+        st1, h1, b1 = post_json(args.base_url, "/api/v1/package",
+                                {"entry": "main_swap.o",
+                                 "thin_archive": "lib/libswap_thin.a"})
+        man1 = decode_manifest(h1) if st1 == 200 else {}
+        rep.check("swap: first packaging succeeds", st1 == 200, f"status={st1} {b1[:200]!r}")
+        swap.write_bytes(v2p)
+        os.utime(swap, ns=(orig_mtime, orig_mtime))
+        rep.check("swap: replacement kept path, size and mtime",
+                  swap.stat().st_size == target and swap.stat().st_mtime_ns == orig_mtime)
+        v2_sha = hashlib.sha256(v2p).hexdigest()
+
+        st2, h2, b2 = post_json(args.base_url, "/api/v1/package",
+                                {"entry": "main_swap.o",
+                                 "thin_archive": "lib/libswap_thin.a"})
+        man2 = decode_manifest(h2) if st2 == 200 else {}
+        mem2 = (man2.get("members") or [{}])[0]
+        rep.check("swap: manifest describes current bytes", mem2.get("sha256") == v2_sha,
+                  f"manifest={mem2.get('sha256')} actual={v2_sha}")
+        rep.check("swap: output archive SHA equals a fresh packaging result",
+                  man2.get("output", {}).get("sha256")
+                  == hashlib.sha256(b2).hexdigest(),
+                  f"{man2.get('output', {}).get('sha256')}")
+        st3, h3, b3 = post_json(args.base_url, "/api/v1/analyze",
+                                {"entry": "main_swap.o",
+                                 "thin_archive": "lib/libswap_thin.a"})
+        man3 = json.loads(b3.decode("utf-8")) if st3 == 200 else {}
+        rep.check("swap: analyze manifest matches package manifest",
+                  man3 == man2, f"analyze={json.dumps(man3)[:200]}")
+        # Restore v1 fixture for repeat runs.
+        swap.write_bytes(v1p)
 
     # Scenario C: flagship + the move-away proof.
     flagship_suffixes = ["obj/d2/util.o", "obj/chain/leaf.o", "obj/d1/util.o",
@@ -457,6 +632,44 @@ def main() -> int:
     expect_error("non-ELF member object -> object_invalid with path",
                  {"entry": "main.o", "thin_archive": "lib/libbadobj_thin.a"},
                  "object_invalid", location_substr="obj/bad/bad.o")
+
+    # A member whose ELF header is fine but whose section table declares a
+    # symbol table running past EOF.  It is NOT selected by main_dbg_keep.o
+    # (which only needs dbg_keep), yet must still be reported.
+    _s, _h, ebody = post_json(args.base_url, "/api/v1/analyze",
+                              {"entry": "main_dbg_keep.o",
+                               "thin_archive": "lib/libtruncsym_thin.a"})
+    eloc = {}
+    try:
+        eloc = json.loads(ebody.decode("utf-8")).get("error", {}).get("location", {})
+    except Exception:  # noqa: BLE001
+        pass
+    rep.check("truncated symbol table error carries member path and offset",
+              "obj/bad/truncsym.o" in json.dumps(eloc) and eloc.get("offset") is not None,
+              json.dumps(eloc))
+    expect_error("truncated symbol table in unselected member -> object_invalid",
+                 {"entry": "main_dbg_keep.o", "thin_archive": "lib/libtruncsym_thin.a"},
+                 "object_invalid", location_substr="obj/bad/truncsym.o")
+
+    # Restore a legal object at the very same path: analysis must proceed
+    # normally again, even though the service had just cached the failure.
+    truncsym = BUILD / "obj/bad/truncsym.o"
+    original_truncsym = truncsym.read_bytes()
+    legal_tmp = truncsym.with_suffix(".legal")
+    shutil.copy2(BUILD / "obj/dbg/keep.o", legal_tmp)
+    try:
+        os.replace(legal_tmp, truncsym)
+        status_ok, _hok, bok = post_json(args.base_url, "/api/v1/analyze",
+                                         {"entry": "main_dbg_keep.o",
+                                          "thin_archive": "lib/libtruncsym_thin.a"})
+        man_ok = json.loads(bok.decode("utf-8")) if status_ok == 200 else {}
+        rep.check("restoring a valid object at the same path resumes analysis",
+                  status_ok == 200
+                  and [m["build_relative_path"] for m in man_ok.get("members", [])]
+                  == ["obj/dbg/keep.o"],
+                  f"status={status_ok} body={bok[:300]!r}")
+    finally:
+        truncsym.write_bytes(original_truncsym)
 
     expect_error("path traversal entry -> path_outside_build_root",
                  {"entry": "../../../../etc/passwd", "thin_archive": "lib/libfw_thin.a"},
